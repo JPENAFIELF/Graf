@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Registro de Valores</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.17.0/xlsx.full.min.js"></script>
+    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2"></script>
+
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@1.4.0"></script>
+ <style>
+
+  #chartContainer {
+    flex: 1 1 80%; /* crecen y se encogen, ocupan aprox 45% cada uno */
+    min-width: 400px; /* tamaño mínimo para que no queden muy pequeños */
+    max-width: 800px; /* opcional para no crecer demasiado */
+  }
+
+  canvas {
+    width: 100% !important; /* ocupa todo el ancho del contenedor */
+    height: auto !important; /* mantiene proporción de altura */
+    display: block;
+  }
+#acumuladoChart {
+  background-color: black;
+  width: 100%;
+  height: auto; 
+}
+  </style>
+</head>
+<body>
+    <h1>Registro de Valores</h1>
+
+    <!-- Selector de Modo -->
+    <label for="modeSelector">Modo de Ingreso:</label>
+    <select id="modeSelector" onchange="changeMode()">
+        <option value="manual">MANUAL</option>
+        <option value="automatic">AUTOMÁTICO</option>
+    </select>
+    <br><br>
+
+    <!-- Conexión Automática -->
+    <div id="automaticSection" style="display:none;">
+        <label for="socketUrl">Dirección del Socket (ngrok):</label>
+        <input type="text" id="socketUrl" placeholder="Ej: https://xxxxx.ngrok-free.app">
+        <button onclick="connectSocket()">Conectar</button>
+        <p id="connectionStatus">Estado: Desconectado</p>
+    </div>
+
+    <!-- Ingreso Manual -->
+    <div id="manualSection">
+        <label for="roundStart">Número de Ronda de Inicio:</label>
+        <input type="number" id="roundStart" value="1" min="1">
+        <input type="number" id="inputValue" placeholder="Introduce un valor">
+        <button onclick="addManualValue()">Agregar Valor</button>
+        <button onclick="removeLastValue()">Borrar Último Valor</button>
+    </div>
+    <br>
+
+    <button onclick="exportToExcel()">Exportar a Excel</button>
+
+    <label for="columnCount">Número de columnas:</label>
+    <select id="columnCount" onchange="updateColumnCount()">
+        <option value="5">5</option>
+        <option value="6">6</option>
+        <option value="10" selected>10</option>
+    </select>
+      <label for="cantidadVisible">Mostrar últimos:</label>
+      <input type="number" id="cantidadVisible" value="50" min="1" max="500" style="width: 60px;"> datos
+    <br>    <br>
+  <div id="chartContainer">
+    <canvas id="acumuladoChart"></canvas>
+  </div>
+
+    <h2>Historial de Valores</h2>
+    <table border="1" id="dataTableContainer">
+        <thead>
+            <tr id="tableHeader"></tr>
+        </thead>
+        <tbody id="dataTable"></tbody>
+    </table>
+
+    <script>
+let coefficients = [];
+let rounds = [];
+let horas = [];
+let niveles = [];
+let columnCount = 10;
+let currentNivel = 0;
+let socket = null;
+
+let datos = [];
+let acumulado = [0];
+let acumuladoData = [0];
+let acumuladoLabels = [0];
+let acumuladoValoresOriginales = [0];
+let acumuladoChart = null;
+let pointColors = ["blue"];
+
+
+
+window.onload = function() {
+    initChart();
+};
+
+
+function initChart() {
+  const ctx = document.getElementById('acumuladoChart').getContext('2d');
+
+  // Calcular mejor EMA
+  const result = getBestEMAPeriod(acumuladoData, 3, 30);
+  const { bestPeriod, bestEMA, mse } = result;
+
+  acumuladoChart = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels: acumuladoLabels,
+      datasets: [
+        {
+          label: 'Acumulado',
+          data: acumuladoData,
+          borderColor: 'blue',
+          borderWidth: 2,
+          fill: false,
+          tension: 0.2,
+          pointBackgroundColor: pointColors,
+          pointBorderColor: pointColors,
+          pointBorderWidth: 1
+        },
+        {
+          label: `EMA (${bestPeriod}) - MSE: ${mse.toFixed(4)}`,
+          data: bestEMA,
+          borderColor: 'orange',
+          borderWidth: 2,
+          fill: false,
+          tension: 0.2,
+          pointRadius: 0,
+          borderDash: [5, 5]
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      animation: false,
+      scales: {
+        x: {
+          display: true,
+          title: {
+            display: true
+          }
+        },
+        y: {
+          display: true,
+          title: {
+            display: true
+          }
+        }
+      },
+      plugins: {
+
+  tooltip: {
+    callbacks: {
+      label: function(context) {
+        const acumulado = context.parsed.y;
+        const index = context.dataIndex;
+        const valorOriginal = acumuladoValoresOriginales[index] !== undefined
+          ? acumuladoValoresOriginales[index].toFixed(2)
+          : '---';
+        return [
+          `Nivel: ${acumulado}`,
+          ` ${valorOriginal}`
+        ];
+      }
+    }
+  },
+
+        zoom: {
+          pan: {
+            enabled: true,
+            mode: 'x' // permite desplazarse horizontalmente sin necesidad de Ctrl
+          },
+          zoom: {
+            wheel: {
+              enabled: true
+            },
+            pinch: {
+              enabled: true
+            },
+            mode: 'x'
+          }
+        }
+      }
+    }
+  });
+
+
+
+
+}
+document.getElementById("inputValue").addEventListener("keydown", function(event) {
+  if (event.key === "Enter") {
+    event.preventDefault(); // evita que recargue el formulario
+    addManualValue();
+  }
+});
+
+
+const inputCantidadVisible = document.getElementById("cantidadVisible");
+inputCantidadVisible.addEventListener("input", () => {
+  const valor = parseInt(inputCantidadVisible.value);
+
+  if (!isNaN(valor) && valor > 0) {
+    cantidadVisible = valor;
+
+    // Zoom acumuladoChart
+    if (acumuladoChart) {
+      const total = acumuladoChart.data.labels.length;
+      const startIndex = Math.max(0, total - cantidadVisible);
+      const endIndex = total - 1;
+
+      acumuladoChart.zoomScale('x', {
+        min: acumuladoChart.data.labels[startIndex],
+        max: acumuladoChart.data.labels[endIndex]
+      });
+    }
+
+  }
+});
+
+function calculateEMA(data, period) {
+  const k = 2 / (period + 1);
+  const initial = data.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  const ema = [initial];
+
+  for (let i = 1; i < data.length; i++) {
+    ema.push(data[i] * k + ema[i - 1] * (1 - k));
+  }
+
+  return ema;
+}
+
+function getBestEMAPeriod(data, min = 3, max = 30) {
+  let bestPeriod = min;
+  let lowestMSE = Infinity;
+  let bestEMA = [];
+
+  for (let period = min; period <= max; period++) {
+    const ema = calculateEMA(data, period);
+    const mse = ema.reduce((sum, e, i) => sum + Math.pow(e - data[i], 2), 0) / data.length;
+
+    if (mse < lowestMSE) {
+      lowestMSE = mse;
+      bestPeriod = period;
+      bestEMA = ema;
+    }
+  }
+
+  return { bestPeriod, bestEMA, mse: lowestMSE };
+}
+
+// Cambiar modo
+function changeMode() {
+    const mode = document.getElementById("modeSelector").value;
+
+    // Limpia todos los datos al cambiar de modo
+    resetAllData();
+
+    if (mode === "manual") {
+        document.getElementById("manualSection").style.display = "block";
+        document.getElementById("automaticSection").style.display = "none";
+    } else {
+        document.getElementById("manualSection").style.display = "none";
+        document.getElementById("automaticSection").style.display = "block";
+    }
+}
+
+function resetAllData() {
+    // Arrays de datos
+coefficients = [];
+rounds = [];
+horas = [];
+niveles = [];
+columnCount = 10;
+currentNivel = 0;
+
+
+datos = [];
+acumulado = [0];
+acumuladoData = [0];
+acumuladoLabels = [0];
+acumuladoValoresOriginales = [0];
+
+pointColors = ["blue"];
+
+    // Tabla
+    updateDataTable();
+
+    // Gráfico
+    if (acumuladoChart) {
+        acumuladoChart.data.labels = [];
+        acumuladoChart.data.datasets[0].data = [];
+        acumuladoChart.data.datasets[1].data = [];
+        acumuladoChart.update();
+    }
+}
+
+
+
+// Conectar socket
+function connectSocket() {
+    const url = document.getElementById("socketUrl").value.trim();
+    if (!url) {
+        alert("Por favor ingresa la dirección del socket.");
+        return;
+    }
+    if (socket) {
+        socket.disconnect();
+    }
+    socket = io(url, { transports: ["websocket"] });
+
+    socket.on("connect", () => {
+        document.getElementById("connectionStatus").innerText = "Estado: Conectado ✅";
+    });
+
+    socket.on("disconnect", () => {
+        document.getElementById("connectionStatus").innerText = "Estado: Desconectado ❌";
+    });
+
+    socket.on("nueva_ronda", (data) => {
+        console.log("Nueva ronda:", data);
+        addValue(parseFloat(data.coef), data.ronda, data.game_time);
+    });
+}
+
+// Agregar valor manual
+function addManualValue() {
+    const coef = parseFloat(document.getElementById("inputValue").value);
+    const ronda = parseInt(document.getElementById("roundStart").value) + coefficients.length;
+    const hora = new Date().toLocaleTimeString();
+    addValue(coef, ronda, hora);
+    document.getElementById("inputValue").value = "";
+}
+
+// Función genérica para agregar valores
+function addValue(coef, ronda, hora) {
+    if (isNaN(coef) || coef < 1.0) return;
+
+    // Calcular nivel
+    if (coef >= 2.0) {
+        currentNivel++;
+    } else {
+        currentNivel--;
+    }
+
+    coefficients.unshift(coef);
+    rounds.unshift(ronda);
+    horas.unshift(hora);
+    niveles.unshift(currentNivel);
+
+    // === Alimentar datos para la gráfica ===
+    acumuladoData.push(currentNivel);              // el acumulado
+    acumuladoLabels.push(ronda);                   // la ronda como etiqueta X
+    acumuladoValoresOriginales.push(parseFloat(coef)); // guardar coef original
+  pointColors.push(getDarkColorForTableValue(coef));
+
+    updateDataTable();
+    updateChart();
+}
+
+
+function getDarkColorForTableValue(value) {
+  if (value === 1.00) return "#8B0000";   // dark red
+  if (value >= 1.01 && value <= 1.99) return "#008080";  // teal
+  if (value >= 2.00 && value <= 9.99) return "#660099";  // dark purple
+  if (value >= 10.00) return "#8B0000";   // dark red again
+}
+
+
+
+
+function updateChart() {
+  if (!acumuladoChart) return;
+
+  // Resetear el zoom manual si el usuario había hecho zoom
+  acumuladoChart.resetZoom();
+
+  // Actualiza los datos
+  acumuladoChart.data.labels = acumuladoLabels;
+  acumuladoChart.data.datasets[0].data = acumuladoData;
+
+  // Recalcular EMA
+  const result = getBestEMAPeriod(acumuladoData, 3, 30);
+  const { bestPeriod, bestEMA, mse } = result;
+
+  // Actualiza la EMA
+  if (acumuladoChart.data.datasets.length > 1) {
+    acumuladoChart.data.datasets[1].data = bestEMA;
+    acumuladoChart.data.datasets[1].label = `EMA (${bestPeriod}) - MSE: ${mse.toFixed(4)}`;
+  }
+
+  // Inicializa anotaciones si no existen
+  if (!acumuladoChart.options.plugins.annotation) {
+    acumuladoChart.options.plugins.annotation = { annotations: {} };
+  }
+  if (!acumuladoChart.options.plugins.annotation.annotations) {
+    acumuladoChart.options.plugins.annotation.annotations = {};
+  }
+
+  const annotations = acumuladoChart.options.plugins.annotation.annotations;
+
+  // Limpia anotaciones anteriores dinámicas
+  delete annotations['soporteResistencia'];
+  delete annotations['cruceEMA'];
+
+  // === Línea soporte/resistencia ===
+  const lastValue = acumuladoData[acumuladoData.length - 1];
+  annotations['soporteResistencia'] = {
+    type: 'line',
+    mode: 'horizontal',
+    scaleID: 'y',
+    value: lastValue,
+    borderColor: lastValue >= 0 ? 'green' : 'red',
+    borderWidth: 2,
+    borderDash: [5, 5],
+    label: {
+      enabled: true,
+      content: lastValue >= 0 ? 'Resistencia' : 'Soporte',
+      position: 'center',
+      backgroundColor: 'rgba(0,0,0,0.6)',
+      color: 'white'
+    }
+  };
+
+  // === Anotación cruce EMA ===
+  const lastEMA = bestEMA.length > 0 ? bestEMA[bestEMA.length - 1] : null;
+  if (lastEMA !== null) {
+    const diff = lastValue - lastEMA;
+    const threshold = 0.001;
+
+    if (diff > threshold) {
+      annotations['cruceEMA'] = {
+        type: 'line',
+        mode: 'horizontal',
+        scaleID: 'y',
+        value: lastEMA,
+        borderColor: 'limegreen',
+        borderWidth: 2,
+        borderDash: [10, 3],
+        label: {
+          enabled: true,
+          content: 'EMA cruzada al alza',
+          position: 'start',
+          backgroundColor: 'rgba(50, 205, 50, 0.3)',
+          color: 'white',
+          font: { weight: 'bold' }
+        }
+      };
+    } else if (diff < -threshold) {
+      annotations['cruceEMA'] = {
+        type: 'line',
+        mode: 'horizontal',
+        scaleID: 'y',
+        value: lastEMA,
+        borderColor: 'red',
+        borderWidth: 2,
+        borderDash: [10, 3],
+        label: {
+          enabled: true,
+          content: 'EMA cruzada a la baja',
+          position: 'start',
+          backgroundColor: 'rgba(255, 0, 0, 0.3)',
+          color: 'white',
+          font: { weight: 'bold' }
+        }
+      };
+    } else {
+      delete annotations['cruceEMA'];
+    }
+  }
+
+
+  // === Zoom dinámico ===
+// Actualizar colores de los puntos dinámicamente
+acumuladoChart.data.datasets[0].pointBackgroundColor = pointColors;
+acumuladoChart.data.datasets[0].pointBorderColor = pointColors;
+
+
+  acumuladoChart.update();
+
+  const cantidadVisible = parseInt(document.getElementById("cantidadVisible").value) || 50;
+  const total = acumuladoLabels.length;
+  if (total >= cantidadVisible) {
+    const startIndex = total - cantidadVisible;
+    const endIndex = total - 1;
+
+    acumuladoChart.zoomScale('x', {
+      min: acumuladoLabels[startIndex],
+      max: acumuladoLabels[endIndex]
+    });
+  }
+}
+
+
+function updateColumnCount() {
+    columnCount = parseInt(document.getElementById("columnCount").value);
+    updateDataTable();
+}
+
+function updateDataTable() {
+    const tableBody = document.getElementById("dataTable");
+    const tableHeader = document.getElementById("tableHeader");
+    tableBody.innerHTML = "";
+    tableHeader.innerHTML = "";
+
+    for (let i = 0; i < columnCount; i++) {
+        const headerCell = document.createElement("th");
+        headerCell.textContent = `Columna ${i + 1}`;
+        tableHeader.appendChild(headerCell);
+    }
+
+    function getColorForValue(value) {
+        if (value === 1.00) return "rgb(255, 182, 193)";
+        if (value >= 1.01 && value <= 1.99) return "rgb(178, 255, 255)";
+        if (value >= 2.00 && value <= 9.99) return "rgb(216, 178, 255)";
+        if (value >= 10.00) return "rgb(255, 182, 193)";
+    }
+
+    let row;
+    for (let i = 0; i < coefficients.length; i++) {
+        if (i % columnCount === 0) {
+            row = document.createElement("tr");
+            tableBody.appendChild(row);
+        }
+
+        const cell = document.createElement("td");
+        const coefficient = coefficients[i];
+        const round = rounds[i];
+        const hora = horas[i];
+        const nivel = niveles[i];
+
+        const bgColor = getColorForValue(coefficient);
+        cell.style.backgroundColor = bgColor;
+
+        cell.innerHTML = `<strong>${coefficient.toFixed(2)}</strong><br>${round}<br>${hora}<br>${nivel}`;
+        row.appendChild(cell);
+    }
+}
+
+function exportToExcel() {
+    const wb = XLSX.utils.book_new();
+
+    let invertedData = [["Ronda", "Coeficiente", "Hora", "Nivel"]];
+    for (let i = coefficients.length - 1; i >= 0; i--) {
+        invertedData.push([rounds[i], coefficients[i].toFixed(2), horas[i], niveles[i]]);
+    }
+    const invertedSheet = XLSX.utils.aoa_to_sheet(invertedData);
+    XLSX.utils.book_append_sheet(wb, invertedSheet, "Historial Rondas");
+
+    const columnSheet = createTransposedColumnSheet();
+    XLSX.utils.book_append_sheet(wb, columnSheet, "Historial por Columnas");
+
+    XLSX.writeFile(wb, "datos.xlsx");
+}
+
+function createTransposedColumnSheet() {
+    const columnData = [];
+    for (let i = 0; i < columnCount; i++) {
+        columnData[i] = [];
+    }
+
+    let colIndex = 0;
+    for (let i = 0; i < coefficients.length; i++) {
+        columnData[colIndex].push(coefficients[i].toFixed(2));
+        columnData[colIndex].push(`${rounds[i]}`);
+        columnData[colIndex].push(`${horas[i]}`);
+        columnData[colIndex].push(`Nivel: ${niveles[i]}`);
+        colIndex = (colIndex + 1) % columnCount;
+    }
+
+    return XLSX.utils.aoa_to_sheet(transposeArray(columnData));
+}
+
+function transposeArray(array) {
+    return array[0].map((_, colIndex) => array.map(row => row[colIndex]));
+}
+    </script>
+</body>
+</html>
